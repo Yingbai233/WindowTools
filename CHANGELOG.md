@@ -30,7 +30,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Exposed corners are raised above MyDockFinder's animation surface again on
   z-order events. While its open animation hands the real window back, the
   rounded pixels are held without a visibility-mask refresh and kept above the
-  animation host on an 8 ms timer, covering the final square-corner flash.
+  animation host on an 8 ms timer.
+- The MyDockFinder open effect also has a non-cloaked path: it temporarily
+  un-maximizes the window while drawing the transition, then maximizes it
+  again at the end. The retired-corner grace clock now restarts while the
+  animation host is visible, so the existing corner layers stay on top for
+  the whole transition instead of disappearing about 400 ms before the final
+  maximized frame returns.
 
 ## [1.0.1] - 2026-12-24
 

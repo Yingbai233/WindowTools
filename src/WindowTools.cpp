@@ -1063,12 +1063,27 @@ void Scan() {
     const ULONGLONG now = GetTickCount64();
     ULONGLONG nextRetireIn = 0;
     bool dockHold = false;
+    const bool dockAnim = IsMyDockFinderAnimating();
     for (auto it = g_tracked.begin(); it != g_tracked.end();) {
         // Retiring overlays are frozen during the close grace and do not need
         // the fast raise loop; only live targets are being handed back.
         if (it->second.seen && it->second.dockHoldUntil > now) dockHold = true;
         if (!it->second.seen) {
             if (it->second.missingSince == 0) it->second.missingSince = now;
+            if (dockAnim) {
+                // Measured MyDockFinder open sequence: the previously maximized
+                // window is un-maximized while its animation is drawn, stays
+                // ineligible for longer than the normal grace period, then is
+                // maximized again while the animation host is still visible.
+                // The whole interval belongs to one transition. Its old corner
+                // layers remained above the animation host (z-order trace);
+                // they only vanished because the grace period expired 400 ms
+                // before the real window became maximized again. Restart the
+                // grace clock on every animation-observed scan, and remember
+                // that this absent window is part of the animation. Once it is
+                // seen again below, normal tracking resumes without rebuilding.
+                it->second.missingSince = now;
+            }
             const ULONGLONG elapsed = now - it->second.missingSince;
             const ULONGLONG grace = IsMyDockFinderPresent() ? kMyDockRetireGraceMs
                                                              : kRetireGraceMs;
