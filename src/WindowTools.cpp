@@ -183,6 +183,9 @@ bool g_scanning = false;
 HWINEVENTHOOK g_hooks[2] = {};
 
 constexpr ULONGLONG kRetireGraceMs = 280;
+// MyDockFinder's close transition can keep drawing its snapshot after the real
+// window has gone. Its animation host stays visible for that whole interval.
+constexpr ULONGLONG kMyDockRetireGraceMs = 1200;
 constexpr ULONGLONG kBackdropCacheMs = 120000;
 
 struct BackdropCacheEntry {
@@ -283,6 +286,17 @@ bool IsExcludedClass(const wchar_t* cls) {
     return false;
 }
 
+// MyDockFinder briefly cloaks a real top-level window (DWMWA_CLOAKED returns
+// DWM_CLOAKED_SHELL) while its own animation window draws the open/close
+// transition.  In that interval the window still has its final maximized
+// rectangle and is still eligible for rounded corners.  A shell-cloaked window
+// on another virtual desktop looks similar, so only accept that state while
+// MyDockFinder's animation host is actually visible.
+bool IsMyDockFinderAnimating() {
+    HWND host = FindWindowW(L"MyDockIconsCwnd", nullptr);
+    return host != nullptr && IsWindowVisible(host);
+}
+
 bool SameRect(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
@@ -310,7 +324,10 @@ bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return false;                                            // other virtual desktops / not shown
+        // Other virtual desktops / fully hidden windows are not shown.  The one
+        // exception is MyDockFinder's open animation, which shell-cloaks the
+        // real maximized window for roughly half a second while it is revealed.
+        if (cloaked != DWM_CLOAKED_SHELL || !IsMyDockFinderAnimating()) return false;
     }
 
     RECT wr{};
@@ -980,11 +997,13 @@ void Scan() {
         if (!it->second.seen) {
             if (it->second.missingSince == 0) it->second.missingSince = now;
             const ULONGLONG elapsed = now - it->second.missingSince;
-            if (elapsed < kRetireGraceMs) {
+            const ULONGLONG grace = IsMyDockFinderAnimating() ? kMyDockRetireGraceMs
+                                                               : kRetireGraceMs;
+            if (elapsed < grace) {
                 // Keep the last composited corners on screen while DWM fades
                 // or animates the disappearing window. Do not query the old
                 // HWND here: it may already be destroyed.
-                const ULONGLONG remaining = kRetireGraceMs - elapsed;
+                const ULONGLONG remaining = grace - elapsed;
                 if (nextRetireIn == 0 || remaining < nextRetireIn) nextRetireIn = remaining;
                 ++it;
                 continue;

@@ -22,6 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Rounded corner overlays now stay in place through the system's window
   opening and closing animations. Recently captured desktop corner tiles are
   reused when a new full-screen window appears, avoiding a sampling delay.
+- MyDockFinder's open animation temporarily shell-cloaks the window it is
+  revealing. Those corners are now kept for the full animation, and the last
+  rounded frame is retained while MyDockFinder finishes its close transition
+  instead of retiring after the ordinary system-animation timeout.
 
 ## [1.0.1] - 2026-12-24
 
