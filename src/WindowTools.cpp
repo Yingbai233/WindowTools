@@ -235,15 +235,19 @@ bool SameRect(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
-// Returns true when hwnd is a regular maximized app window that should get
-// rounded corners.  "out" is the screen-space work area that will be rounded.
-bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
-    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsZoomed(hwnd)) return false;
+bool VisibleFrame(HWND hwnd, RECT& out);
 
-    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    if ((style & WS_CAPTION) != WS_CAPTION) return false;       // skip borderless/fullscreen windows
+// Returns true when hwnd occupies a whole display: either a regular maximized
+// window (including one in the background) or a borderless/fullscreen window
+// covering its monitor.  Foreground/z-order state is deliberately irrelevant.
+// "out" is the visible screen-space rectangle that will be rounded.
+bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+
     const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (exStyle & WS_EX_TOOLWINDOW) return false;
+    // Skip tool windows and click-through/transparent notification overlays.
+    // Ordinary app windows, including borderless and fullscreen ones, pass.
+    if (exStyle & (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) return false;
 
     wchar_t cls[128] = {};
     if (GetClassNameW(hwnd, cls, 128) > 0 && IsExcludedClass(cls)) return false;
@@ -259,9 +263,14 @@ bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
 
     RECT wr{};
     if (!GetWindowRect(hwnd, &wr)) return false;
-    if (wr.right - wr.left < 160 || wr.bottom - wr.top < 120) return false;
+    RECT visible{};
+    if (!VisibleFrame(hwnd, visible)) visible = wr;
+    if (visible.right - visible.left < 160 || visible.bottom - visible.top < 120) return false;
 
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    // Pick the display on which this window is most visible.  This also lets a
+    // background fullscreen window on a secondary display be tracked with that
+    // display's own profile.
+    HMONITOR mon = MonitorFromRect(&visible, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
@@ -270,22 +279,22 @@ bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
     const RECT& monitor = mi.rcMonitor;
     const RECT& work = mi.rcWork;
 
-    // Fullscreen windows (games, videos) are not "maximized app windows" and
-    // must not be touched. A regular maximized window does not cover the whole
-    // monitor while a taskbar reduces the work area.
-    const bool coversMonitor = wr.left <= monitor.left && wr.top <= monitor.top &&
-                               wr.right >= monitor.right && wr.bottom >= monitor.bottom;
-    const bool workIsSmaller = (work.right - work.left < monitor.right - monitor.left) ||
-                               (work.bottom - work.top < monitor.bottom - monitor.top);
-    if (coversMonitor && workIsSmaller) return false;
+    auto covers = [](const RECT& a, const RECT& b) {
+        return a.left <= b.left && a.top <= b.top && a.right >= b.right && a.bottom >= b.bottom;
+    };
+    const bool zoomed = IsZoomed(hwnd) != FALSE;
+    const bool fullscreen = covers(wr, monitor) || covers(visible, monitor);
+    const bool coversWork = covers(wr, work) || covers(visible, work);
 
-    // Only touch windows that really occupy their monitor's work area.
-    if (wr.left > work.left || wr.top > work.top || wr.right < work.right || wr.bottom < work.bottom) {
-        return false;
-    }
+    // This is the whole eligibility test: maximized or monitor-covering, no
+    // foreground or "topmost visible window" requirement.  Multiple stacked
+    // fullscreen windows are all tracked concurrently; the per-pixel visibility
+    // mask decides which of their corner pixels are exposed.
+    if (!zoomed && !fullscreen && !coversWork) return false;
 
-    const int rw = work.right - work.left;
-    const int rh = work.bottom - work.top;
+    RECT frame = zoomed ? work : (fullscreen ? monitor : work);
+    const int rw = frame.right - frame.left;
+    const int rh = frame.bottom - frame.top;
     if (rw < 100 || rh < 100) return false;
 
     UINT dpi = GetDpiForWindow(hwnd);
@@ -296,7 +305,7 @@ bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
     if (maxRad < 1) return false;
     if (rad > maxRad) rad = maxRad;
 
-    out = work;
+    out = frame;
     outRadius = rad;
     return true;
 }
@@ -630,6 +639,14 @@ void BuildVisibilityMask(HWND target, const RECT& corner, int size, std::vector<
         if (h == target) break;
         if (h == g_probe || IsOverlayWindow(h)) continue;   // our own transient/overlay layers
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        // Only opaque application windows occlude a target.  Explorer/shell
+        // surfaces and utility overlays (input UI, GPU/notification layers)
+        // can be "visible" full-screen rectangles without painting an opaque
+        // pixel.  Treating those as occluders would mask every corner.
+        const LONG_PTR ocEx = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ocEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED)) continue;
+        wchar_t ocClass[128] = {};
+        if (GetClassNameW(h, ocClass, 128) > 0 && IsExcludedClass(ocClass)) continue;
 
         // GetWindowRect includes the invisible DWM resize borders. A window
         // maximized on one monitor can therefore have a raw rectangle that

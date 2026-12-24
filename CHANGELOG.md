@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   only part of a rear maximized window's corner. Previously the whole corner
   overlay was hidden on any overlap, exposing square pixels on the visible
   remainder of the rear window.
+- Every visible full-screen window is now eligible for rounded corners,
+  including borderless full-screen windows and maximized windows in the
+  background. Eligibility no longer depends on a window being in the
+  foreground.
 
 ## [1.0.1] - 2026-12-24
 
