@@ -846,7 +846,13 @@ void BuildVisuals(HWND target, Tracked& t) {
                             top ? t.frame.top : t.frame.bottom - sampleSize,
                             left ? t.frame.left + sampleSize : t.frame.right,
                             top ? t.frame.top + sampleSize : t.frame.bottom};
-            if (!TryCachedBackdrop(fullCorner, sampleSize, t.backdrop[i]) &&
+            // Cached tiles are desktop/wallpaper samples only. Use one only
+            // when the desktop really is the next visible backdrop for this
+            // particular window and corner.
+            const bool desktopIsBackdrop =
+                FindBackdropSource(target, fullCorner) == GetShellWindow();
+            if (!(desktopIsBackdrop &&
+                  TryCachedBackdrop(fullCorner, sampleSize, t.backdrop[i])) &&
                 !SampleBackdrop(target, fullCorner, sampleSize, t.backdrop[i])) {
                 t.backdrop[i].clear();
                 if (t.overlay[i]) {
