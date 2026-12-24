@@ -52,6 +52,7 @@ constexpr int kDefaultRadius = 16;
 constexpr UINT kScanIntervalMs = 250;
 constexpr UINT_PTR kScanTimerId = 1;
 constexpr UINT_PTR kRetireTimerId = 2;
+constexpr UINT_PTR kDockRaiseTimerId = 3;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 2;
@@ -175,6 +176,11 @@ struct Tracked {
     // when it went missing so the visible corner pixels can finish the
     // animation instead of disappearing before the window does.
     ULONGLONG missingSince = 0;
+    // MyDockFinder draws the end of its open animation in a layered host above
+    // the restored frame, then takes that host away. During that handoff keep
+    // the already-rounded pixels and reassert them above the host continuously
+    // instead of letting a transient z-order/mask change expose square corners.
+    ULONGLONG dockHoldUntil = 0;
 };
 
 std::unordered_map<HWND, Tracked> g_tracked;
@@ -186,6 +192,8 @@ constexpr ULONGLONG kRetireGraceMs = 280;
 // MyDockFinder's close transition can keep drawing its snapshot after the real
 // window has gone. Its animation host stays visible for that whole interval.
 constexpr ULONGLONG kMyDockRetireGraceMs = 1200;
+constexpr ULONGLONG kDockHandoffMs = 1000;
+constexpr UINT kDockRaiseIntervalMs = 8;
 constexpr ULONGLONG kBackdropCacheMs = 120000;
 
 struct BackdropCacheEntry {
@@ -796,9 +804,22 @@ void BuildVisibilityMask(HWND target, const RECT& corner, int size, std::vector<
 
 void RefreshVisibility(HWND target, Tracked& t) {
     const int size = t.radius;
+    const bool dockHold =
+        GetTickCount64() < t.dockHoldUntil &&
+        !t.mask[0].empty() && t.mask[1].size() == t.mask[2].size() &&
+        t.mask[1].size() == t.mask[3].size();
     for (int i = 0; i < 4; ++i) {
         HWND ov = t.overlay[i];
         if (!ov) continue;
+        if (dockHold && t.mask[i].size() == static_cast<size_t>(size) * size) {
+            // Do not recompute visibility in the handoff window. MyDockFinder
+            // briefly puts its animation helper above the uncloaked frame; a
+            // normal mask would hide the corner for exactly that frame.
+            t.visible[i] = true;
+            SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            continue;
+        }
         std::vector<uint8_t> mask;
         BuildVisibilityMask(target, t.corner[i], size, mask);
         const bool show = std::any_of(mask.begin(), mask.end(), [](uint8_t v) { return v != 0; });
@@ -942,7 +963,11 @@ void BuildVisuals(HWND target, Tracked& t) {
         // changes position, size and pixels in one atomic composition step, so
         // the old rounded corners never disappear while dragging the slider.
         std::vector<uint8_t> mask;
-        BuildVisibilityMask(target, t.corner[i], size, mask);
+        if (GetTickCount64() < t.dockHoldUntil) {
+            mask.assign(static_cast<size_t>(size) * size, 1);
+        } else {
+            BuildVisibilityMask(target, t.corner[i], size, mask);
+        }
         if (!PaintOverlay(ov, t.corner[i], i, tile, mask)) {
             DestroyWindow(ov);
             t.overlay[i] = nullptr;
@@ -966,6 +991,19 @@ void BuildVisuals(HWND target, Tracked& t) {
     RefreshVisibility(target, t);
 }
 
+void ExtendDockHandoff(HWND hwnd, Tracked& t, ULONGLONG now) {
+    // Only the actual open/close animation creates a handoff window. A window
+    // merely sitting cloaked on another virtual desktop must not keep an
+    // overlay raised forever.
+    if (!IsMyDockFinderAnimating()) return;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0) {
+        const ULONGLONG until = now + kDockHandoffMs;
+        if (until > t.dockHoldUntil) t.dockHoldUntil = until;
+    }
+}
+
 BOOL CALLBACK EnumProc(HWND hwnd, LPARAM) {
     RECT frame{};
     int radius = 0;
@@ -978,6 +1016,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM) {
         if (it->second.pid == pid) {
             Tracked& t = it->second;
             t.seen = true;
+            ExtendDockHandoff(hwnd, t, GetTickCount64());
             bool incomplete = false;
             for (int i = 0; i < 4; ++i) {
                 if (!t.overlay[i] || t.backdrop[i].empty()) incomplete = true;
@@ -1001,6 +1040,7 @@ BOOL CALLBACK EnumProc(HWND hwnd, LPARAM) {
     t.radius = radius;
     t.seen = true;
     auto inserted = g_tracked.emplace(hwnd, t);
+    ExtendDockHandoff(hwnd, inserted.first->second, GetTickCount64());
     BuildVisuals(hwnd, inserted.first->second);
     return TRUE;
 }
@@ -1012,6 +1052,7 @@ void Scan() {
     }
     if (!anyEnabled) {
         if (!g_tracked.empty() || g_probe) RestoreAll();
+        if (g_hidden) KillTimer(g_hidden, kDockRaiseTimerId);
         return;
     }
     if (g_scanning) return;
@@ -1021,7 +1062,11 @@ void Scan() {
     EnumWindows(EnumProc, 0);
     const ULONGLONG now = GetTickCount64();
     ULONGLONG nextRetireIn = 0;
+    bool dockHold = false;
     for (auto it = g_tracked.begin(); it != g_tracked.end();) {
+        // Retiring overlays are frozen during the close grace and do not need
+        // the fast raise loop; only live targets are being handed back.
+        if (it->second.seen && it->second.dockHoldUntil > now) dockHold = true;
         if (!it->second.seen) {
             if (it->second.missingSince == 0) it->second.missingSince = now;
             const ULONGLONG elapsed = now - it->second.missingSince;
@@ -1048,6 +1093,11 @@ void Scan() {
             SetTimer(g_hidden, kRetireTimerId, static_cast<UINT>(nextRetireIn), nullptr);
         } else {
             KillTimer(g_hidden, kRetireTimerId);
+        }
+        if (dockHold) {
+            SetTimer(g_hidden, kDockRaiseTimerId, kDockRaiseIntervalMs, nullptr);
+        } else {
+            KillTimer(g_hidden, kDockRaiseTimerId);
         }
     }
     g_scanning = false;
@@ -1933,6 +1983,7 @@ void Shutdown() {
     if (g_hidden) {
         KillTimer(g_hidden, kScanTimerId);
         KillTimer(g_hidden, kRetireTimerId);
+        KillTimer(g_hidden, kDockRaiseTimerId);
     }
     Rounding::UninstallEventHooks();
     RemoveTrayIcon();
@@ -1969,6 +2020,8 @@ LRESULT CALLBACK HiddenProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Rounding::Scan();
         } else if (wp == kRetireTimerId) {
             KillTimer(hwnd, kRetireTimerId);
+            Rounding::Scan();
+        } else if (wp == kDockRaiseTimerId) {
             Rounding::Scan();
         }
         return 0;

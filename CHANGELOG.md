@@ -28,8 +28,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   while MyDockFinder finishes its close transition instead of retiring after
   the ordinary system-animation timeout.
 - Exposed corners are raised above MyDockFinder's animation surface again on
-  z-order events, removing the square-corner flash at the end of its open
-  animation.
+  z-order events. While its open animation hands the real window back, the
+  rounded pixels are held without a visibility-mask refresh and kept above the
+  animation host on an 8 ms timer, covering the final square-corner flash.
 
 ## [1.0.1] - 2026-12-24
 
