@@ -16,6 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   including borderless full-screen windows and maximized windows in the
   background. Eligibility no longer depends on a window being in the
   foreground.
+- Stacked full-screen windows now use the wallpaper/deeper backdrop for
+  their corners instead of sampling the square corner of the window below.
+  Background full-screen windows keep their own corner overlays as well.
 
 ## [1.0.1] - 2026-12-24
 

@@ -435,6 +435,14 @@ HWND FindBackdropSource(HWND target, const RECT& corner) {
         GetWindowThreadProcessId(h, &pid);
         if (pid == 0 || pid == GetCurrentProcessId()) continue;
 
+        // Another full-screen window that we also round is not a valid
+        // backdrop: its raw corner is still square at sampling time.  Using it
+        // would paint those square pixels into the front window's corner.
+        // Look through it to the next backdrop (eventually the wallpaper).
+        RECT candidateFrame{};
+        int candidateRadius = 0;
+        if (ComputeTarget(h, candidateFrame, candidateRadius)) continue;
+
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) continue;
 
@@ -647,6 +655,19 @@ void BuildVisibilityMask(HWND target, const RECT& corner, int size, std::vector<
         if (ocEx & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED)) continue;
         wchar_t ocClass[128] = {};
         if (GetClassNameW(h, ocClass, 128) > 0 && IsExcludedClass(ocClass)) continue;
+
+        // A higher tracked full-screen window with the same frame and radius
+        // draws the identical antialiased corner pixels.  Treat it as
+        // transparent here: every full-screen window, foreground or background,
+        // keeps its own overlays instead of having them hidden by the front one.
+        const auto selfIt = g_tracked.find(target);
+        const auto ocIt = g_tracked.find(h);
+        if (selfIt != g_tracked.end() && ocIt != g_tracked.end() &&
+            ocIt->second.seen && ocIt->second.overlayCount == 4 &&
+            ocIt->second.radius == selfIt->second.radius &&
+            SameRect(ocIt->second.frame, selfIt->second.frame)) {
+            continue;
+        }
 
         // GetWindowRect includes the invisible DWM resize borders. A window
         // maximized on one monitor can therefore have a raw rectangle that
