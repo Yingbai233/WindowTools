@@ -156,6 +156,11 @@ struct Tracked {
     HWND overlay[4] = {};  // TL, TR, BL, BR
     RECT corner[4] = {};   // screen rect of each corner overlay
     bool visible[4] = {};
+    // One byte per overlay pixel: 1 where the target is visible, 0 where a
+    // higher window covers it.  A higher window may cover only part of the
+    // corner tile; hiding the whole tile in that case would leave the exposed
+    // remainder of the target's corner square.
+    std::vector<uint8_t> mask[4];
     int overlayCount = 0;
     // Backdrop tiles are sampled once at the largest possible radius (48 DIP).
     // Radius changes then only re-crop and repaint these cached pixels: the
@@ -360,6 +365,7 @@ void DestroyVisuals(Tracked& t) {
         }
         t.corner[i] = {};
         t.visible[i] = false;
+        t.mask[i].clear();
     }
     t.overlayCount = 0;
     t.backdropSize = 0;
@@ -530,9 +536,11 @@ bool SampleBackdrop(HWND target, const RECT& corner, int size, std::vector<uint3
 // Builds the premultiplied 32-bpp bitmap for one corner.  outsideAlpha is the
 // antialiased fraction of a pixel that lies beyond the rounded rectangle.
 bool PaintOverlay(HWND overlay, const RECT& corner, int cornerIndex,
-                  const std::vector<uint32_t>& bg) {
+                  const std::vector<uint32_t>& bg, const std::vector<uint8_t>& mask) {
     const int size = static_cast<int>(std::sqrt(static_cast<double>(bg.size())));
-    if (size < 1 || static_cast<size_t>(size) * size != bg.size()) return false;
+    if (size < 1 || static_cast<size_t>(size) * size != bg.size() ||
+        mask.size() != bg.size())
+        return false;
 
     HDC screenDC = GetDC(nullptr);
     HDC memDC = CreateCompatibleDC(screenDC);
@@ -564,13 +572,18 @@ bool PaintOverlay(HWND overlay, const RECT& corner, int cornerIndex,
     uint32_t* dst = static_cast<uint32_t*>(bits);
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
+            const size_t index = static_cast<size_t>(y) * size + x;
+            if (!mask[index]) {
+                dst[index] = 0;
+                continue;
+            }
             const float dx = (static_cast<float>(x) + 0.5f) - cx;
             const float dy = (static_cast<float>(y) + 0.5f) - cy;
             float a = std::sqrt(dx * dx + dy * dy) - r + 0.5f;
             if (a < 0.0f) a = 0.0f;
             else if (a > 1.0f) a = 1.0f;
             const unsigned alpha = static_cast<unsigned>(a * 255.0f + 0.5f);
-            const uint32_t p = bg[static_cast<size_t>(y) * size + x];
+            const uint32_t p = bg[index];
             const unsigned b = p & 0xFFu;
             const unsigned g = (p >> 8) & 0xFFu;
             const unsigned rd = (p >> 16) & 0xFFu;
@@ -578,7 +591,7 @@ bool PaintOverlay(HWND overlay, const RECT& corner, int cornerIndex,
                                 (((rd * alpha + 127u) / 255u) << 16) |
                                 (((g * alpha + 127u) / 255u) << 8) |
                                 ((b * alpha + 127u) / 255u);
-            dst[static_cast<size_t>(y) * size + x] = pm;
+            dst[index] = pm;
         }
     }
 
@@ -605,18 +618,16 @@ bool IsOverlayWindow(HWND h) {
            wcscmp(cls, L"WindowTools.BackdropProbe") == 0;
 }
 
-bool RectsIntersect(const RECT& a, const RECT& b) {
-    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-}
-
 // Maximized windows live in the normal (non-topmost) z-order band.  Windows
 // refuses to lift another process's window above such a full-screen window
 // within that band (SetWindowPos(ov, target, ...) is silently ignored), so the
-// corner layers are topmost.  To avoid stale masks over other apps, a corner
-// is shown only while the target is the first visible window covering it.
-bool CornerIsExposed(HWND target, const RECT& corner) {
+// corner layers are topmost.  To avoid stale masks over other apps, compute
+// per-pixel visibility: the target supplies the rounded corner only where it
+// is not covered by a window higher in the z-order.
+void BuildVisibilityMask(HWND target, const RECT& corner, int size, std::vector<uint8_t>& mask) {
+    mask.assign(static_cast<size_t>(size) * size, 1);
     for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
-        if (h == target) return true;
+        if (h == target) break;
         if (h == g_probe || IsOverlayWindow(h)) continue;   // our own transient/overlay layers
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
 
@@ -634,16 +645,59 @@ bool CornerIsExposed(HWND target, const RECT& corner) {
             cloaked != 0) {
             continue;
         }
-        if (RectsIntersect(wr, corner)) return false;
+        RECT hit{};
+        if (!IntersectRect(&hit, &wr, &corner)) continue;
+        const int x0 = (std::max)(hit.left, corner.left) - corner.left;
+        const int x1 = (std::min)(hit.right, corner.right) - corner.left;
+        const int y0 = (std::max)(hit.top, corner.top) - corner.top;
+        const int y1 = (std::min)(hit.bottom, corner.bottom) - corner.top;
+        if (x0 >= x1 || y0 >= y1) continue;
+        for (int y = y0; y < y1; ++y) {
+            std::memset(mask.data() + static_cast<size_t>(y) * size + x0, 0, x1 - x0);
+        }
     }
-    return false;
 }
 
 void RefreshVisibility(HWND target, Tracked& t) {
+    const int size = t.radius;
     for (int i = 0; i < 4; ++i) {
         HWND ov = t.overlay[i];
         if (!ov) continue;
-        const bool show = CornerIsExposed(target, t.corner[i]);
+        std::vector<uint8_t> mask;
+        BuildVisibilityMask(target, t.corner[i], size, mask);
+        const bool show = std::any_of(mask.begin(), mask.end(), [](uint8_t v) { return v != 0; });
+
+        // A window moving over just part of the tile changes the visibility
+        // mask but leaves some (or all) of the target's corner exposed.  Only
+        // the covered pixels are cleared, and the rest keeps its antialiasing.
+        if (t.mask[i] != mask) {
+            if (t.backdropSize < size ||
+                t.backdrop[i].size() != static_cast<size_t>(t.backdropSize) * t.backdropSize) {
+                ShowWindow(ov, SW_HIDE);
+                t.visible[i] = false;
+                continue;
+            }
+            const bool left = (i == 0 || i == 2);
+            const bool top = (i == 0 || i == 1);
+            const int offsetX = left ? 0 : t.backdropSize - size;
+            const int offsetY = top ? 0 : t.backdropSize - size;
+            std::vector<uint32_t> tile(static_cast<size_t>(size) * size);
+            for (int y = 0; y < size; ++y) {
+                std::memcpy(tile.data() + static_cast<size_t>(y) * size,
+                            t.backdrop[i].data() +
+                                static_cast<size_t>(y + offsetY) * t.backdropSize + offsetX,
+                            static_cast<size_t>(size) * sizeof(uint32_t));
+            }
+            if (!PaintOverlay(ov, t.corner[i], i, tile, mask)) {
+                DestroyWindow(ov);
+                t.overlay[i] = nullptr;
+                t.mask[i].clear();
+                t.visible[i] = false;
+                --t.overlayCount;
+                continue;
+            }
+            t.mask[i] = mask;
+        }
         t.visible[i] = show;
         const bool currentlyVisible = IsWindowVisible(ov) != FALSE;
         if (show) {
@@ -688,6 +742,7 @@ void BuildVisuals(HWND target, Tracked& t) {
     t.corner[3] = {t.frame.right - size, t.frame.bottom - size, t.frame.right, t.frame.bottom};
 
     for (int i = 0; i < 4; ++i) {
+        t.mask[i].clear();
         const bool left = (i == 0 || i == 2);
         const bool top = (i == 0 || i == 1);
         if (t.backdrop[i].size() != static_cast<size_t>(sampleSize) * sampleSize) {
@@ -738,12 +793,15 @@ void BuildVisuals(HWND target, Tracked& t) {
         // Repaint the existing layered window in place. UpdateLayeredWindow
         // changes position, size and pixels in one atomic composition step, so
         // the old rounded corners never disappear while dragging the slider.
-        if (!PaintOverlay(ov, t.corner[i], i, tile)) {
+        std::vector<uint8_t> mask;
+        BuildVisibilityMask(target, t.corner[i], size, mask);
+        if (!PaintOverlay(ov, t.corner[i], i, tile, mask)) {
             DestroyWindow(ov);
             t.overlay[i] = nullptr;
             --t.overlayCount;
             continue;
         }
+        t.mask[i] = std::move(mask);
         // A non-topmost layer cannot be placed above another process's
         // full-screen maximized window; use the topmost band instead.
         const LONG_PTR ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);

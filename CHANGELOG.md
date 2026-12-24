@@ -4,6 +4,15 @@ All notable changes to WindowTools are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-24
+
+### Fixed
+
+- Rounded corners are now masked per pixel when a foreground window covers
+  only part of a rear maximized window's corner. Previously the whole corner
+  overlay was hidden on any overlap, exposing square pixels on the visible
+  remainder of the rear window.
+
 ## [1.0.1] - 2026-12-24
 
 ### Fixed
@@ -27,5 +36,6 @@ First public stable release.
 - Optional sign-in launch through a per-user Task Scheduler task.
 - Single-file portable x64 build using C++17, Win32 and the static C runtime.
 
+[1.0.2]: https://github.com/Yingbai233/WindowTools/releases/tag/v1.0.2
 [1.0.1]: https://github.com/Yingbai233/WindowTools/releases/tag/v1.0.1
 [1.0.0]: https://github.com/Yingbai233/WindowTools/releases/tag/v1.0.0
