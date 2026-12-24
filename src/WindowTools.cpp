@@ -389,7 +389,12 @@ void EnsureProbe() {
 }
 
 bool VisibleFrame(HWND hwnd, RECT& out) {
-    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out, sizeof(out)))) return true;
+    RECT visible{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible))) &&
+        visible.right > visible.left && visible.bottom > visible.top) {
+        out = visible;
+        return true;
+    }
     return GetWindowRect(hwnd, &out) != FALSE;
 }
 
@@ -615,8 +620,13 @@ bool CornerIsExposed(HWND target, const RECT& corner) {
         if (h == g_probe || IsOverlayWindow(h)) continue;   // our own transient/overlay layers
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
 
+        // GetWindowRect includes the invisible DWM resize borders. A window
+        // maximized on one monitor can therefore have a raw rectangle that
+        // overlaps a neighbouring monitor by several pixels, even though it
+        // paints nothing there. That used to hide the other monitor's corners.
+        // Test occlusion against the pixels the window really shows instead.
         RECT wr{};
-        if (!GetWindowRect(h, &wr)) continue;
+        if (!VisibleFrame(h, wr)) continue;
         if (wr.right <= wr.left || wr.bottom <= wr.top) continue;
 
         DWORD cloaked = 0;
@@ -625,15 +635,6 @@ bool CornerIsExposed(HWND target, const RECT& corner) {
             continue;
         }
         if (RectsIntersect(wr, corner)) return false;
-        // During the maximize animation the window may not cover the corner
-        // yet, while its final state is already SW_MAXIMIZE.  Hide the old
-        // target's topmost corners immediately instead of letting them flash
-        // over the animating window.
-        if (IsZoomed(h) &&
-            MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) ==
-                MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)) {
-            return false;
-        }
     }
     return false;
 }
@@ -1365,7 +1366,7 @@ void CreateSettingsControls(HWND hwnd) {
     MakeControl(hwnd, WC_STATIC, L"48", SS_RIGHT | SS_CENTERIMAGE, IDC_SLIDER_MAX);
 
     MakeControl(hwnd, WC_BUTTON, L"登录 Windows 后自动启动（驻留托盘）", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART);
-    MakeControl(hwnd, WC_STATIC, L"关闭后仍在后台运行；可从任务栏／托盘重新打开。", SS_LEFT | SS_CENTERIMAGE, IDC_NOTE);
+    MakeControl(hwnd, WC_STATIC, L"关闭后仅在系统托盘驻留；单击托盘图标可重新打开。", SS_LEFT | SS_CENTERIMAGE, IDC_NOTE);
     MakeControl(hwnd, WC_BUTTON, L"退出 WindowTools", BS_PUSHBUTTON | WS_TABSTOP, IDC_EXITAPP);
     MakeControl(hwnd, WC_BUTTON, L"关闭", BS_DEFPUSHBUTTON | WS_TABSTOP, IDCANCEL);
 }
@@ -1414,29 +1415,12 @@ void SetRadiusDip(int dip) {
     Rounding::NotifyOptionsChanged();
 }
 
-bool TrayIconReachable() {
-    if (!g_trayAdded || !g_hidden) return false;
-    NOTIFYICONIDENTIFIER id{};
-    id.cbSize = sizeof(id);
-    id.hWnd = g_hidden;
-    id.uID = kTrayIconId;
-    RECT iconRect{};
-    if (FAILED(Shell_NotifyIconGetRect(&id, &iconRect))) return false;
-    const HMONITOR mon = MonitorFromRect(&iconRect, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
-    const int cx = (iconRect.left + iconRect.right) / 2;
-    const int cy = (iconRect.top + iconRect.bottom) / 2;
-    const RECT& screen = mi.rcMonitor;
-    return cx >= screen.left && cx < screen.right && cy >= screen.top && cy < screen.bottom;
-}
-
 void HideSettings() {
     if (!g_settings) return;
-    // Some taskbar replacements hide Explorer's notification area. In that
-    // case keep an icon on the taskbar/dock instead of hiding every entry point.
-    ShowWindow(g_settings, TrayIconReachable() ? SW_HIDE : SW_MINIMIZE);
+    // Closing the settings window only hides it. Do not minimize it to the
+    // taskbar: a resident tray application should leave just its notification
+    // icon there. The tray callback (or launching the exe again) restores it.
+    ShowWindow(g_settings, SW_HIDE);
 }
 
 void ShowSettings() {

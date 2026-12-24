@@ -4,6 +4,15 @@ All notable changes to WindowTools are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-24
+
+### Fixed
+
+- Closing WindowTools now hides the settings window to the notification area without leaving a minimized taskbar button behind.
+- Corrected the tray hint shown in the settings window.
+- Neighboring displays keep their rounded corners when another display is activated; occlusion checks use each window's visible DWM frame instead of its invisible resize borders.
+- Maximized windows that are only partially covered, including rear windows in a stack, retain rounded corners at every exposed corner.
+
 ## [1.0.0] - 2026-12-24
 
 First public stable release.
@@ -18,4 +27,5 @@ First public stable release.
 - Optional sign-in launch through a per-user Task Scheduler task.
 - Single-file portable x64 build using C++17, Win32 and the static C runtime.
 
+[1.0.1]: https://github.com/Yingbai233/WindowTools/releases/tag/v1.0.1
 [1.0.0]: https://github.com/Yingbai233/WindowTools/releases/tag/v1.0.0
