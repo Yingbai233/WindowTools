@@ -5,7 +5,7 @@
 ![Language](https://img.shields.io/badge/language-C%2B%2B17-00599C)
 [![License](https://img.shields.io/github/license/Yingbai233/WindowTools)](LICENSE)
 
-WindowTools 是一款面向 Windows 10/11 的轻量级窗口圆角工具。它为**最大化窗口**绘制平滑的圆角，并允许用户为每一台显示器分别设置启用状态和圆角半径。
+WindowTools 是一款 Windows 10/11 的轻量级窗口圆角工具。它为**最大化窗口**绘制平滑的圆角，并允许用户为每一台显示器分别设置启用状态和圆角半径。
 
 项目采用纯 C++ 与 Win32 API 开发，不注入其他进程，不修改应用程序文件，发布形式为单文件便携版可执行程序。
 
@@ -44,7 +44,6 @@ WindowTools 是一款面向 Windows 10/11 的轻量级窗口圆角工具。它�
 4. 最大化任意带有标准标题栏的窗口，即可看到该显示器对应的圆角效果。
 5. 关闭设置窗口后，WindowTools 会继续在后台运行。要彻底退出，请使用主窗口中的 **退出 WindowTools** 按钮，或托盘右键菜单中的 **退出**。
 
-如果使用第三方任务栏或 Dock 并隐藏了系统托盘，关闭主窗口后可以从任务栏 / Dock 中重新打开 WindowTools。
 
 ## 开机自启动
 
