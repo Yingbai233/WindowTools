@@ -19,6 +19,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Stacked full-screen windows now use the wallpaper/deeper backdrop for
   their corners instead of sampling the square corner of the window below.
   Background full-screen windows keep their own corner overlays as well.
+- Rounded corner overlays now stay in place through the system's window
+  opening and closing animations. Recently captured desktop corner tiles are
+  reused when a new full-screen window appears, avoiding a sampling delay.
 
 ## [1.0.1] - 2026-12-24
 

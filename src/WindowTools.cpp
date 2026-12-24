@@ -51,6 +51,7 @@ constexpr int kMaxRadius = 48;
 constexpr int kDefaultRadius = 16;
 constexpr UINT kScanIntervalMs = 250;
 constexpr UINT_PTR kScanTimerId = 1;
+constexpr UINT_PTR kRetireTimerId = 2;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 2;
@@ -169,12 +170,56 @@ struct Tracked {
     RECT backdropFrame{};
     std::vector<uint32_t> backdrop[4];
     bool seen = false;
+    // When a target is closing or in a system show/hide transition it stops
+    // qualifying before DWM has finished animating its last frame. Remember
+    // when it went missing so the visible corner pixels can finish the
+    // animation instead of disappearing before the window does.
+    ULONGLONG missingSince = 0;
 };
 
 std::unordered_map<HWND, Tracked> g_tracked;
 HWND g_probe = nullptr;
 bool g_scanning = false;
 HWINEVENTHOOK g_hooks[2] = {};
+
+constexpr ULONGLONG kRetireGraceMs = 280;
+constexpr ULONGLONG kBackdropCacheMs = 120000;
+
+struct BackdropCacheEntry {
+    RECT corner{};
+    int size = 0;
+    ULONGLONG stamp = 0;
+    std::vector<uint32_t> pixels;
+};
+std::vector<BackdropCacheEntry> g_backdropCache;
+
+bool TryCachedBackdrop(const RECT& corner, int size, std::vector<uint32_t>& pixels) {
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = g_backdropCache.begin(); it != g_backdropCache.end();) {
+        if (now - it->stamp > kBackdropCacheMs) {
+            it = g_backdropCache.erase(it);
+            continue;
+        }
+        if (it->size == size && EqualRect(&it->corner, &corner)) {
+            pixels = it->pixels;
+            return true;
+        }
+        ++it;
+    }
+    return false;
+}
+
+void RememberBackdrop(const RECT& corner, int size, const std::vector<uint32_t>& pixels) {
+    const ULONGLONG now = GetTickCount64();
+    for (auto& item : g_backdropCache) {
+        if (item.size == size && EqualRect(&item.corner, &corner)) {
+            item.stamp = now;
+            item.pixels = pixels;
+            return;
+        }
+    }
+    g_backdropCache.push_back({corner, size, now, pixels});
+}
 
 // Explorer, the shell, and other apps change the window stack without sending
 // us a message. A win-event hook turns those changes into an immediate scan:
@@ -191,6 +236,13 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
     if (!hwnd) return;
     if (event >= EVENT_OBJECT_DESTROY && event <= EVENT_OBJECT_LOCATIONCHANGE) {
         if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+    }
+    // DESTROY is delivered after the HWND is already invalid. It is still the
+    // earliest reliable cue that a top-level window has gone, so start its
+    // exit animation promptly instead of waiting for the next poll.
+    if (event == EVENT_OBJECT_DESTROY) {
+        QueueRescan();
+        return;
     }
     if (!IsWindow(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd) return;
     QueueRescan();
@@ -547,6 +599,12 @@ bool SampleBackdrop(HWND target, const RECT& corner, int size, std::vector<uint3
     DwmUnregisterThumbnail(thumb);
     ShowWindow(g_probe, SW_HIDE);
     DwmFlush();
+    if (success && source == GetShellWindow()) {
+        // Desktop-background samples are expensive to acquire. Reuse a recent
+        // one when the next full-screen window appears so its corners exist
+        // from the first frame of the opening animation.
+        RememberBackdrop(corner, size, bg);
+    }
     return success;
 }
 
@@ -788,7 +846,8 @@ void BuildVisuals(HWND target, Tracked& t) {
                             top ? t.frame.top : t.frame.bottom - sampleSize,
                             left ? t.frame.left + sampleSize : t.frame.right,
                             top ? t.frame.top + sampleSize : t.frame.bottom};
-            if (!SampleBackdrop(target, fullCorner, sampleSize, t.backdrop[i])) {
+            if (!TryCachedBackdrop(fullCorner, sampleSize, t.backdrop[i]) &&
+                !SampleBackdrop(target, fullCorner, sampleSize, t.backdrop[i])) {
                 t.backdrop[i].clear();
                 if (t.overlay[i]) {
                     DestroyWindow(t.overlay[i]);
@@ -909,12 +968,33 @@ void Scan() {
 
     for (auto& kv : g_tracked) kv.second.seen = false;
     EnumWindows(EnumProc, 0);
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG nextRetireIn = 0;
     for (auto it = g_tracked.begin(); it != g_tracked.end();) {
         if (!it->second.seen) {
+            if (it->second.missingSince == 0) it->second.missingSince = now;
+            const ULONGLONG elapsed = now - it->second.missingSince;
+            if (elapsed < kRetireGraceMs) {
+                // Keep the last composited corners on screen while DWM fades
+                // or animates the disappearing window. Do not query the old
+                // HWND here: it may already be destroyed.
+                const ULONGLONG remaining = kRetireGraceMs - elapsed;
+                if (nextRetireIn == 0 || remaining < nextRetireIn) nextRetireIn = remaining;
+                ++it;
+                continue;
+            }
             DestroyVisuals(it->second);
             it = g_tracked.erase(it);
         } else {
+            it->second.missingSince = 0;
             ++it;
+        }
+    }
+    if (g_hidden) {
+        if (nextRetireIn != 0) {
+            SetTimer(g_hidden, kRetireTimerId, static_cast<UINT>(nextRetireIn), nullptr);
+        } else {
+            KillTimer(g_hidden, kRetireTimerId);
         }
     }
     g_scanning = false;
@@ -1797,7 +1877,10 @@ void ShowTrayMenu(HWND owner) {
 }
 
 void Shutdown() {
-    if (g_hidden) KillTimer(g_hidden, kScanTimerId);
+    if (g_hidden) {
+        KillTimer(g_hidden, kScanTimerId);
+        KillTimer(g_hidden, kRetireTimerId);
+    }
     Rounding::UninstallEventHooks();
     RemoveTrayIcon();
     Rounding::RestoreAll();
@@ -1830,6 +1913,9 @@ LRESULT CALLBACK HiddenProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kScanTimerId) {
             if (!g_trayAdded) AddTrayIcon();
+            Rounding::Scan();
+        } else if (wp == kRetireTimerId) {
+            KillTimer(hwnd, kRetireTimerId);
             Rounding::Scan();
         }
         return 0;
