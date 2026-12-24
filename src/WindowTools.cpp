@@ -297,6 +297,20 @@ bool IsMyDockFinderAnimating() {
     return host != nullptr && IsWindowVisible(host);
 }
 
+// The animation host is not necessarily the same surface for the open and
+// close effects.  These windows stay alive for as long as MyDockFinder is
+// running, so use them (not the transient animation canvas) for lifetime
+// decisions.
+bool IsMyDockFinderPresent() {
+    static const wchar_t* const kWindows[] = {
+        L"MyDockFinderCaptureHwnd", L"MyDockAPP", L"MyFinderApp", L"MyDockIconsCwnd",
+    };
+    for (const wchar_t* name : kWindows) {
+        if (FindWindowW(name, nullptr)) return true;
+    }
+    return false;
+}
+
 bool SameRect(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
@@ -324,10 +338,19 @@ bool ComputeTarget(HWND hwnd, RECT& out, int& outRadius) {
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        // Other virtual desktops / fully hidden windows are not shown.  The one
-        // exception is MyDockFinder's open animation, which shell-cloaks the
-        // real maximized window for roughly half a second while it is revealed.
-        if (cloaked != DWM_CLOAKED_SHELL || !IsMyDockFinderAnimating()) return false;
+        // Other virtual desktops / fully hidden windows are not shown.
+        // MyDockFinder cloaks a real maximized window while it paints the
+        // open/close transition, then restores it.  The open effect uses a
+        // shell cloak; the close effect can use another cloak flag.  Keep an
+        // already-tracked window alive for the entire handoff instead of
+        // requiring it to look uncloaked on every 250 ms scan.
+        const auto known = g_tracked.find(hwnd);
+        const bool alreadyTracked = known != g_tracked.end() && known->second.pid == pid;
+        const bool myDockTransition =
+            IsMyDockFinderPresent() &&
+            (alreadyTracked ||
+             (cloaked == DWM_CLOAKED_SHELL && IsMyDockFinderAnimating()));
+        if (!myDockTransition) return false;
     }
 
     RECT wr{};
@@ -815,7 +838,12 @@ void RefreshVisibility(HWND target, Tracked& t) {
         const bool currentlyVisible = IsWindowVisible(ov) != FALSE;
         if (show) {
             const LONG_PTR ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);
-            if (!(ex & WS_EX_TOPMOST)) {
+            // MyDockFinder raises its layered animation surface above other
+            // topmost windows while it hands the real window back. Z-order
+            // changes arrive as WinEvents, so put every exposed corner back on
+            // top immediately. Otherwise the newly uncloaked square frame is
+            // visible for a frame before the next timer tick.
+            if (!(ex & WS_EX_TOPMOST) || IsMyDockFinderPresent()) {
                 SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             } else if (!currentlyVisible) {
@@ -997,8 +1025,8 @@ void Scan() {
         if (!it->second.seen) {
             if (it->second.missingSince == 0) it->second.missingSince = now;
             const ULONGLONG elapsed = now - it->second.missingSince;
-            const ULONGLONG grace = IsMyDockFinderAnimating() ? kMyDockRetireGraceMs
-                                                               : kRetireGraceMs;
+            const ULONGLONG grace = IsMyDockFinderPresent() ? kMyDockRetireGraceMs
+                                                             : kRetireGraceMs;
             if (elapsed < grace) {
                 // Keep the last composited corners on screen while DWM fades
                 // or animates the disappearing window. Do not query the old
