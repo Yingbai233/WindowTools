@@ -1,0 +1,15 @@
+# Build intermediates and local test artifacts
+/bin/
+/release/
+/probe/
+/tests/
+/tools/
+
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+*.zip
